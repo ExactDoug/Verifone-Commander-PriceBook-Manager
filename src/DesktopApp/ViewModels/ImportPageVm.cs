@@ -20,11 +20,15 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
     using VerifoneCommander.PriceBookManager.Core.Models;
     using VerifoneCommander.PriceBookManager.DesktopApp.Models;
 
-    public partial class ImportPageVm : PageVm
+    public partial class ImportPageVm : PageVm, IRecipient<LoginStateChangedMessage>
     {
         private readonly ICachingSapphireClient sapphireClient;
 
         private ImportResult lastResult;
+
+        // Bumped on every login-state change (logout, mode switch, new login). A preview
+        // or batch is only valid for the generation it was created in.
+        private int sessionGeneration;
 
         [ObservableProperty]
         private ObservableCollection<ImportRowVm> rows = new ObservableCollection<ImportRowVm>();
@@ -64,6 +68,8 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
             this.ImportCommand = new AsyncRelayCommand(
                 this.ImportAsync,
                 () => this.ImportableCount > 0 && !this.IsBusy);
+
+            this.Messenger.Register<LoginStateChangedMessage>(this);
         }
 
         public override string Name => "Import";
@@ -77,8 +83,17 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
 
         public string ImportButtonText => $"Import {this.ImportableCount} valid row(s)";
 
+        void IRecipient<LoginStateChangedMessage>.Receive(LoginStateChangedMessage message)
+        {
+            // Invalidate synchronously so no in-flight parse or batch can act on the old session.
+            Interlocked.Increment(ref this.sessionGeneration);
+            Task.Run(async () => await this.DispatchOnUiThreadAsync(this.ClearPreview).ConfigureAwait(false));
+        }
+
         public async Task LoadCsvAsync(string sourceName, string content)
         {
+            var generation = Volatile.Read(ref this.sessionGeneration);
+
             await this.DispatchOnUiThreadAsync(() =>
             {
                 this.IsBusy = true;
@@ -132,6 +147,14 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
 
             await this.DispatchOnUiThreadAsync(() =>
             {
+                // The session changed while parsing: the result was built against another
+                // backend's IDs, so discard it.
+                if (generation != Volatile.Read(ref this.sessionGeneration))
+                {
+                    this.IsBusy = false;
+                    return;
+                }
+
                 this.lastResult = result;
                 this.Rows = new ObservableCollection<ImportRowVm>(rowVms);
                 this.ImportableCount = result.ImportableCount;
@@ -154,8 +177,23 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
             }).ConfigureAwait(false);
         }
 
+        private void ClearPreview()
+        {
+            this.lastResult = null;
+            this.Rows = new ObservableCollection<ImportRowVm>();
+            this.ImportableCount = 0;
+            this.WarningCount = 0;
+            this.ErrorCount = 0;
+            this.HasResult = false;
+            this.FileName = null;
+            this.FileError = null;
+            this.IsBusy = false;
+        }
+
         private async Task ImportAsync(CancellationToken cancellationToken)
         {
+            var generation = Volatile.Read(ref this.sessionGeneration);
+
             var importable = this.lastResult?.Rows
                 .Where(r => r.Status != ImportRowStatus.Error && r.Plu != null)
                 .ToList() ?? new List<ImportRow>();
@@ -171,13 +209,29 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
 
             var successCount = 0;
             var failCount = 0;
+            var aborted = false;
+            var cancelled = false;
 
             foreach (var row in importable)
             {
+                // Stop (do not continue against a different session/backend) if the
+                // login state or mode changed since the operator confirmed.
+                if (generation != Volatile.Read(ref this.sessionGeneration))
+                {
+                    aborted = true;
+                    break;
+                }
+
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     await this.sapphireClient.UpdatePriceLookUpAsync(row.Plu, cancellationToken).ConfigureAwait(false);
                     successCount++;
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled = true;
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -192,6 +246,8 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
 
             var localSuccess = successCount;
             var localFail = failCount;
+            var localAborted = aborted || generation != Volatile.Read(ref this.sessionGeneration);
+            var localCancelled = cancelled;
 
             await this.DispatchOnUiThreadAsync(() =>
             {
@@ -205,7 +261,19 @@ namespace VerifoneCommander.PriceBookManager.DesktopApp.ViewModels
                 this.ErrorCount = 0;
                 this.HasResult = false;
 
-                if (localFail == 0)
+                if (localAborted)
+                {
+                    this.SetInfoBar(
+                        InfoBarSeverity.Warning,
+                        $"Import stopped because the session or mode changed. {localSuccess} item(s) were written before it stopped; {localFail} failed. Re-preview the file before importing again.");
+                }
+                else if (localCancelled)
+                {
+                    this.SetInfoBar(
+                        InfoBarSeverity.Warning,
+                        $"Import cancelled. {localSuccess} item(s) were written; {localFail} failed.");
+                }
+                else if (localFail == 0)
                 {
                     var target = App.IsMockMode ? "mock data" : "the live POS";
                     this.SetInfoBar(InfoBarSeverity.Success, $"Imported {localSuccess} item(s) to {target}.");
