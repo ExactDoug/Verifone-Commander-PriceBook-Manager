@@ -22,6 +22,8 @@ namespace VerifoneCommander.PriceBookManager.Core.Import
     /// </summary>
     public static class PluImportParser
     {
+        public const double MaxPrice = 999999.99;
+
         public static readonly IReadOnlyList<string> RequiredColumns =
             new[] { "upc", "description", "department", "price" };
 
@@ -46,9 +48,29 @@ namespace VerifoneCommander.PriceBookManager.Core.Import
                 return result;
             }
 
+            var seenKeys = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int i = 1; i < rows.Count; i++)
             {
-                result.Rows.Add(ParseRow(i, rows[i], columnIndex, departmentsByName));
+                var row = ParseRow(i, rows[i], columnIndex, departmentsByName);
+
+                // Same normalized UPC (zero-padded to 14) + modifier twice in one file:
+                // the last write would silently win, so reject the later rows.
+                if (row.Status != ImportRowStatus.Error && row.Plu != null)
+                {
+                    var key = row.Plu.Ean13.ToString("D14", CultureInfo.InvariantCulture) + "|" + row.Plu.Modifier.ToString(CultureInfo.InvariantCulture);
+                    if (seenKeys.TryGetValue(key, out var firstLine))
+                    {
+                        row.Messages.Add($"Duplicate of line {firstLine} (same UPC and modifier); only the first occurrence can be imported.");
+                        row.Status = ImportRowStatus.Error;
+                        row.Plu = null;
+                    }
+                    else
+                    {
+                        seenKeys[key] = i;
+                    }
+                }
+
+                result.Rows.Add(row);
             }
 
             if (result.Rows.Count == 0)
@@ -173,9 +195,21 @@ namespace VerifoneCommander.PriceBookManager.Core.Import
                 row.Messages.Add("Price is required.");
                 error = true;
             }
-            else if (!double.TryParse(rawPrice, NumberStyles.Number, CultureInfo.InvariantCulture, out price) || price < 0)
+            else if (!double.TryParse(rawPrice, NumberStyles.Number, CultureInfo.InvariantCulture, out price) ||
+                     !double.IsFinite(price) ||
+                     price < 0)
             {
                 row.Messages.Add("Price must be a non-negative number.");
+                error = true;
+            }
+            else if (price > MaxPrice)
+            {
+                row.Messages.Add($"Price must not exceed {MaxPrice.ToString("0.00", CultureInfo.InvariantCulture)}.");
+                error = true;
+            }
+            else if (Math.Abs((price * 100) - Math.Round(price * 100)) > 1e-6)
+            {
+                row.Messages.Add("Price must have at most 2 decimal places.");
                 error = true;
             }
 
